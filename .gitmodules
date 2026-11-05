@@ -1,0 +1,3 @@
+[submodule "ndpi-engine/nDPI-dev"]
+	path = ndpi-engine/nDPI-dev
+	url = https://github.com/ntop/nDPI.git
