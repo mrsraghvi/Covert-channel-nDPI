@@ -7,13 +7,14 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
+from typing import Annotated
 
 from fastapi import (Depends, FastAPI, File, HTTPException, Query, Request,
                       UploadFile, WebSocket, WebSocketDisconnect)
 from fastapi.middleware.cors import CORSMiddleware
-from sqlalchemy import func, select, update
+from sqlalchemy import case, func, select, update
 
 from .database import (
     Alert, AsyncSessionLocal, BlockedIP, Flow, Threshold, engine as db_engine,
@@ -55,12 +56,24 @@ async def lifespan(app: FastAPI):
         for r in rows:
             engine.block_ip(r.ip, r.reason)
     log.info("loaded %d active blocklist entries", len(engine.blocked_ips))
-    global _tcp_task
+    global _tcp_task, _sim_task, _sim_stop_event
+    await engine.start()
     _tcp_task = asyncio.create_task(tcp_ingest_server(engine))
     log.info("CovertScope backend started. nDPI ingest socket listening on :9999")
-    yield
-    if _tcp_task:
-        _tcp_task.cancel()
+    try:
+        yield
+    finally:
+        if _sim_stop_event:
+            _sim_stop_event.set()
+        if _sim_task:
+            await _sim_task
+            _sim_task = None
+        if _tcp_task:
+            _tcp_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await _tcp_task
+            _tcp_task = None
+        await engine.stop()
 
 
 app = FastAPI(title="CovertScope API", version="1.0.0", lifespan=lifespan)
@@ -133,6 +146,10 @@ async def health():
         "capture_mode": engine.capture_mode,
         "flows_ingested": engine.totals["flows"],
         "alerts_raised": engine.totals["alerts"],
+        "ingest_queue_depth": engine.ingest_queue_depth,
+        "ingest_durable_pending": engine.durable_pending,
+        "ingest_db_retrying": engine.db_retrying,
+        "ingest_db_write_retries": engine.db_write_retries,
         "ts": time.time(),
     }
 
@@ -188,13 +205,19 @@ async def get_flows(
     protocol: str | None = None,
     covert_only: bool = False,
     limit: int = Query(100, le=1000),
+    after_id: Annotated[int | None, Query(ge=0)] = None,
 ):
     async with AsyncSessionLocal() as session:
-        stmt = select(Flow).order_by(Flow.created_at.desc()).limit(limit)
+        stmt = select(Flow)
         if protocol:
             stmt = stmt.where(Flow.ndpi_protocol == protocol)
         if covert_only:
             stmt = stmt.where(Flow.is_covert == True)  # noqa: E712
+        if after_id is not None:
+            stmt = stmt.where(Flow.id > after_id).order_by(Flow.id.asc())
+        else:
+            stmt = stmt.order_by(Flow.created_at.desc(), Flow.id.desc())
+        stmt = stmt.limit(limit)
         rows = (await session.execute(stmt)).scalars().all()
         return [
             FlowOut(
@@ -216,7 +239,9 @@ async def get_flows(
 async def get_alerts(
     min_confidence: str | None = None,
     covert_type: str | None = None,
-    limit: int = Query(100, le=1000),
+    limit: int = Query(100, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    after_id: Annotated[int | None, Query(ge=0)] = None,
 ):
     order = {"LOW": 0, "MEDIUM": 1, "HIGH": 2, "CRITICAL": 3}
     async with AsyncSessionLocal() as session:
@@ -226,13 +251,28 @@ async def get_alerts(
         stmt = (
             select(Alert, Flow.src_ip, Flow.dst_ip)
             .join(Flow, Flow.id == Alert.flow_id, isouter=True)
-            .order_by(Alert.created_at.desc())
-            .limit(limit)
         )
         if covert_type:
             stmt = stmt.where(Alert.covert_type == covert_type)
+        if min_confidence:
+            floor = order.get(min_confidence.upper(), 0)
+            confidence_rank = case(
+                (Alert.confidence == "MEDIUM", 1),
+                (Alert.confidence == "HIGH", 2),
+                (Alert.confidence == "CRITICAL", 3),
+                else_=0,
+            )
+            stmt = stmt.where(confidence_rank >= floor)
+        if after_id is not None:
+            stmt = stmt.where(Alert.id > after_id).order_by(Alert.id.asc()).limit(limit)
+        else:
+            stmt = (
+                stmt.order_by(Alert.created_at.desc(), Alert.id.desc())
+                .limit(limit)
+                .offset(offset)
+            )
         rows = (await session.execute(stmt)).all()
-        out = [
+        return [
             AlertOut(
                 id=a.id, flow_id=a.flow_id, covert_type=a.covert_type,
                 stat_score=a.stat_score, ml_score=a.ml_score, final_score=a.final_score,
@@ -243,10 +283,6 @@ async def get_alerts(
             )
             for a, src_ip, dst_ip in rows
         ]
-        if min_confidence:
-            floor = order.get(min_confidence.upper(), 0)
-            out = [r for r in out if order.get(r.confidence, 0) >= floor]
-        return out
 
 
 @app.post("/api/alerts/{alert_id}/ack", dependencies=[auth_dep])
@@ -358,9 +394,8 @@ async def capture_replay(request: Request, file: UploadFile = File(...)):
         first_flow_id = engine._flow_counter + 1
         for offset, record in enumerate(records):
             record["flow_id"] = first_flow_id + offset
-            _, alert = await engine.ingest(record)
-            if alert:
-                alerts_raised += 1
+        results = await engine.ingest_many(records)
+        alerts_raised = sum(1 for _, alert in results if alert)
     finally:
         engine.capture_active = False
         engine.capture_mode = "stopped"

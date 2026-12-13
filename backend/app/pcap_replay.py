@@ -68,8 +68,10 @@ class _Flow:
         dns_query = self.dns_queries[-1] if self.dns_queries else None
         host = self.http_host or (dns_query if self.protocol == "DNS" else None)
         dns_label = (dns_query or "").split(".", 1)[0]
-        dns_queries_per_sec = len(self.dns_queries) / max(
-            (self.last_seen - self.first_seen), 0.001
+        observation_seconds = self.last_seen - self.first_seen
+        dns_queries_per_sec = (
+            len(self.dns_queries) / observation_seconds
+            if observation_seconds > 0 else 0.0
         )
         return {
             "flow_id": flow_id,

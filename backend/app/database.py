@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import (
     AsyncSession, async_sessionmaker, create_async_engine,
 )
 from sqlalchemy.orm import declarative_base
-from sqlalchemy.dialects.postgresql import INET
+from sqlalchemy.dialects.postgresql import INET, JSONB, UUID
 
 DATABASE_URL = os.getenv(
     "DATABASE_URL",
@@ -27,6 +27,7 @@ class Flow(Base):
     __tablename__ = "flows"
 
     id = Column(BigInteger, primary_key=True)
+    ingest_id = Column(UUID(as_uuid=True), unique=True)
     flow_uid = Column(BigInteger, nullable=False)
     src_ip = Column(INET, nullable=False)
     src_port = Column(Integer)
@@ -70,6 +71,14 @@ class Flow(Base):
     first_seen = Column(DateTime(timezone=True), server_default=func.now())
     last_seen = Column(DateTime(timezone=True), server_default=func.now())
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+
+class IngestQueue(Base):
+    __tablename__ = "ingest_queue"
+
+    id = Column(UUID(as_uuid=True), primary_key=True)
+    raw_flow = Column(JSONB, nullable=False)
+    enqueued_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class Alert(Base):

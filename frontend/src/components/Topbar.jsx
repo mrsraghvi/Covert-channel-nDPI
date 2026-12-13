@@ -1,6 +1,6 @@
 import Waveform from "./Waveform";
 
-export default function Topbar({ connected, demoMode, packetsPerSec = 0, activeAlerts = 0, onOpenApiKey }) {
+export default function Topbar({ connected, demoMode, packetsPerSec = 0, activeIncidents = 0, onOpenApiKey }) {
   const wave = Math.min(1, (packetsPerSec || 0) / 40 + 0.15);
   return (
     <header
@@ -29,7 +29,7 @@ export default function Topbar({ connected, demoMode, packetsPerSec = 0, activeA
       </div>
 
       <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-        {activeAlerts > 0 && (
+        {activeIncidents > 0 && (
           <div
             className="mono"
             style={{
@@ -40,7 +40,7 @@ export default function Topbar({ connected, demoMode, packetsPerSec = 0, activeA
             }}
           >
             <span style={{ width: 6, height: 6, borderRadius: "50%", background: "var(--signal-red)" }} />
-            {activeAlerts} active alert{activeAlerts === 1 ? "" : "s"}
+            {activeIncidents} active incident{activeIncidents === 1 ? "" : "s"}
           </div>
         )}
 

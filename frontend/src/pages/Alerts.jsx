@@ -3,6 +3,7 @@ import { PageHeader, SectionLabel } from "./Dashboard";
 import { ConfidenceBadge, EmptyState, BlockedBadge } from "../components/Primitives";
 import BlockConfirmModal from "../components/BlockConfirmModal";
 import { api } from "../lib/api";
+import { formatAlertTimestamp, groupAlerts } from "../lib/alertGroups";
 
 const CONFIDENCE_ORDER = { LOW: 0, MEDIUM: 1, HIGH: 2, CRITICAL: 3 };
 const TYPES = ["ALL", "TIMING", "DNS", "HTTP", "ICMP", "GENERIC"];
@@ -16,23 +17,26 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
 
   const filtered = useMemo(() => {
     const floor = CONFIDENCE_ORDER[minConfidence] ?? 0;
-    return [...alerts]
-      .reverse()
+    const matchingEvents = [...alerts]
       .filter((a) => (CONFIDENCE_ORDER[a.confidence] ?? 0) >= floor)
       .filter((a) => (typeFilter === "ALL" ? true : a.covert_type === typeFilter));
+    return groupAlerts(matchingEvents);
   }, [alerts, minConfidence, typeFilter]);
+  const filteredEventCount = filtered.reduce((count, group) => count + group.eventCount, 0);
 
-  async function handleAck(alert) {
-    setAcked((prev) => new Set(prev).add(alert.id));
-    onAcknowledge?.(alert.id);
+  async function handleAck(group) {
+    const ids = group.events.map((event) => event.id).filter((id) => id != null);
+    setAcked((prev) => new Set([...prev, ...ids]));
+    ids.forEach((id) => onAcknowledge?.(id));
     try {
-      await api.ackAlert(alert.id);
+      await Promise.all(ids.map((id) => api.ackAlert(id)));
     } catch {
       /* demo mode / offline — local-only ack is fine */
     }
   }
 
-  function openBlockConfirm(alert) {
+  function openBlockConfirm(group) {
+    const alert = group.latest;
     setBlockTarget({ ip: alert.src_ip, alertId: alert.id, covertType: alert.covert_type, confidence: alert.confidence });
   }
 
@@ -51,7 +55,7 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
     <div style={{ display: "flex", flexDirection: "column", gap: 20 }}>
       <PageHeader
         title="Alerts"
-        subtitle="Combined statistical + ML detections, tiered by confidence. Expand a card for the full reasoning and remediation guidance."
+        subtitle="Repeated alerts from the same source IP and detection type within five minutes are grouped. Expand a group to review its loaded events; detections remain stored individually."
       />
 
       <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 16 }}>
@@ -90,7 +94,7 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
           </button>
         ))}
         <div style={{ marginLeft: "auto", fontSize: 12, color: "var(--text-muted)" }} className="mono">
-          {filtered.length} shown
+          {filtered.length} group{filtered.length === 1 ? "" : "s"} · {filteredEventCount} event{filteredEventCount === 1 ? "" : "s"}
         </div>
       </div>
 
@@ -98,13 +102,14 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
         <div className="card"><EmptyState title="No alerts match these filters" body="Try lowering the minimum confidence tier." /></div>
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          {filtered.map((a) => {
-            const isOpen = expanded === (a.id ?? a.flow_id);
-            const isAcked = a.acknowledged || acked.has(a.id);
+          {filtered.map((group) => {
+            const a = group.latest;
+            const isOpen = expanded === group.key;
+            const isAcked = group.events.every((event) => event.acknowledged || acked.has(event.id));
             return (
-              <div key={a.id ?? `${a.flow_id}-${a.created_at}`} className="card" style={{ padding: 0, overflow: "hidden" }}>
+              <div key={group.key} className="card" style={{ padding: 0, overflow: "hidden" }}>
                 <button
-                  onClick={() => setExpanded(isOpen ? null : (a.id ?? a.flow_id))}
+                  onClick={() => setExpanded(isOpen ? null : group.key)}
                   className="focus-ring"
                   style={{
                     width: "100%", display: "flex", alignItems: "center", justifyContent: "space-between",
@@ -118,6 +123,11 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
                     <span style={{ fontSize: 12.5, color: "var(--text-muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
                       flow #{a.flow_id}
                     </span>
+                    {group.eventCount > 1 && (
+                      <span className="mono" style={{ fontSize: 11.5, color: "var(--signal-amber)" }}>
+                        {group.eventCount} events / 5 min
+                      </span>
+                    )}
                     {a.src_ip && (
                       <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{a.src_ip}</span>
                     )}
@@ -142,6 +152,38 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
                         <p style={{ fontSize: 13, color: "var(--text-secondary)", lineHeight: 1.6, margin: 0 }}>{a.recommendation}</p>
                       </div>
                     </div>
+                    {group.eventCount > 1 && (
+                      <div style={{ marginTop: 18 }}>
+                        <SectionLabel>Detections in this incident</SectionLabel>
+                        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                          {group.events.map((event) => (
+                            <div
+                              key={event.id ?? event.flow_id}
+                              className="mono"
+                              style={{
+                                display: "grid",
+                                gridTemplateColumns: "minmax(120px, 1fr) minmax(120px, 1fr) auto auto",
+                                gap: 12,
+                                padding: "8px 10px",
+                                border: "1px solid var(--hairline-soft)",
+                                borderRadius: 6,
+                                fontSize: 11.5,
+                                color: "var(--text-secondary)",
+                              }}
+                            >
+                              <span>{formatAlertTimestamp(event)}</span>
+                              <span>flow #{event.flow_id} · {event.dst_ip || event.dst || "unknown destination"}</span>
+                              <span>{event.confidence}</span>
+                              <span>{((event.final_score || 0) * 100).toFixed(0)}%</span>
+                              <span style={{ gridColumn: "1 / -1" }}>{event.reason || "No reason recorded"}</span>
+                              <span style={{ gridColumn: "1 / -1", color: "var(--text-muted)" }}>
+                                {event.recommendation || "No recommendation recorded"}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                     <div style={{ display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 16 }}>
                       {a.src_ip && (blockedIps.has(a.src_ip) ? (
                         <button
@@ -157,7 +199,7 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
                         </button>
                       ) : (
                         <button
-                          onClick={() => openBlockConfirm(a)}
+                          onClick={() => openBlockConfirm(group)}
                           className="mono focus-ring"
                           style={{
                             fontSize: 12, fontWeight: 600, padding: "7px 14px", borderRadius: 7,
@@ -169,7 +211,7 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
                         </button>
                       ))}
                       <button
-                        onClick={() => handleAck(a)}
+                        onClick={() => handleAck(group)}
                         disabled={isAcked}
                         className="mono focus-ring"
                         style={{
@@ -180,7 +222,7 @@ export default function Alerts({ alerts, blockedIps = new Map(), onBlock, onUnbl
                           border: "1px solid var(--hairline)",
                         }}
                       >
-                        {isAcked ? "Acknowledged" : "Acknowledge alert"}
+                        {isAcked ? "Acknowledged" : group.eventCount > 1 ? "Acknowledge group" : "Acknowledge alert"}
                       </button>
                     </div>
                   </div>

@@ -159,5 +159,5 @@ async def run_simulator(engine, stop_event: asyncio.Event, covert_ratio: float =
             record = covert_flow(flow_id)
         else:
             record = benign_flow(flow_id)
-        await engine.ingest(record)
+        await engine.enqueue(record)
         await asyncio.sleep(random.uniform(MIN_FLOW_INTERVAL_SECONDS, MAX_FLOW_INTERVAL_SECONDS))

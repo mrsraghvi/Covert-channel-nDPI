@@ -94,6 +94,7 @@ class BlocklistPostgresIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(api_flow.src_ip, "192.0.2.11")
             self.assertEqual(api_flow.dst_ip, "198.51.100.17")
         finally:
+            await ingest_engine.stop()
             if flow is not None:
                 async with self.session_factory() as session:
                     await session.execute(Flow.__table__.delete().where(Flow.id == flow.id))

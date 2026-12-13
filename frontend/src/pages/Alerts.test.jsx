@@ -22,6 +22,7 @@ const alerts = [
     final_score: 0.2,
     reason: "Low-confidence DNS pattern",
     recommendation: "Review DNS traffic",
+    created_at: "2025-01-01T00:00:00Z",
   },
   {
     id: 20,
@@ -32,6 +33,7 @@ const alerts = [
     final_score: 0.85,
     reason: "Periodic packet timing",
     recommendation: "Investigate the source",
+    created_at: "2025-01-01T00:01:00Z",
   },
   {
     id: 30,
@@ -42,6 +44,7 @@ const alerts = [
     final_score: 0.95,
     reason: "High-volume DNS tunnel",
     recommendation: "Isolate the source",
+    created_at: "2025-01-01T00:02:00Z",
   },
 ];
 
@@ -64,7 +67,7 @@ describe("Alerts", () => {
     fireEvent.click(screen.getByRole("button", { name: "TIMING" }));
     expect(screen.getByText("flow #200")).not.toBeNull();
     expect(screen.queryByText("flow #300")).toBeNull();
-    expect(screen.getByText("1 shown")).not.toBeNull();
+    expect(screen.getByText("1 group · 1 event")).not.toBeNull();
   });
 
   it("expands alert reasoning and acknowledges only once", async () => {
@@ -83,6 +86,42 @@ describe("Alerts", () => {
     expect(onAcknowledge).toHaveBeenCalledOnce();
     expect(onAcknowledge).toHaveBeenCalledWith(30);
     expect(screen.getByRole("button", { name: "Acknowledged" }).disabled).toBe(true);
+  });
+
+  it("groups matching source/type alerts and acknowledges every event in the group", async () => {
+    api.ackAlert.mockResolvedValue({});
+    const onAcknowledge = vi.fn();
+    const incidentAlerts = [
+      {
+        ...alerts[0],
+        id: 101,
+        flow_id: 1001,
+        src_ip: "192.0.2.77",
+        dst_ip: "203.0.113.1",
+        created_at: "2025-01-01T00:00:00Z",
+      },
+      {
+        ...alerts[0],
+        id: 102,
+        flow_id: 1002,
+        src_ip: "192.0.2.77",
+        dst_ip: "203.0.113.2",
+        created_at: "2025-01-01T00:04:00Z",
+      },
+    ];
+    render(<Alerts alerts={incidentAlerts} onAcknowledge={onAcknowledge} />);
+
+    expect(screen.getByText("1 group · 2 events")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /flow #1002/ }));
+    expect(screen.getByText(/flow #1001 · 203\.0\.113\.1/)).not.toBeNull();
+    expect(screen.getByText(/flow #1002 · 203\.0\.113\.2/)).not.toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Acknowledge group" }));
+    expect(await screen.findByRole("button", { name: "Acknowledged" })).not.toBeNull();
+    expect(api.ackAlert).toHaveBeenCalledTimes(2);
+    expect(api.ackAlert).toHaveBeenCalledWith(101);
+    expect(api.ackAlert).toHaveBeenCalledWith(102);
+    expect(onAcknowledge).toHaveBeenCalledTimes(2);
   });
 
   it("keeps alerts acknowledged by the backend marked after rendering", () => {
@@ -133,6 +172,6 @@ describe("Alerts", () => {
     fireEvent.click(screen.getByRole("button", { name: "ICMP" }));
 
     expect(screen.getByText("No alerts match these filters")).not.toBeNull();
-    expect(screen.getByText("0 shown")).not.toBeNull();
+    expect(screen.getByText("0 groups · 0 events")).not.toBeNull();
   });
 });

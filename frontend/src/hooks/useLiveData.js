@@ -12,6 +12,8 @@ import {
 
 const MAX_FLOWS = 300;
 const MAX_ALERTS = 200;
+const RECONNECT_BASE_DELAY_MS = 1000;
+const RECONNECT_MAX_DELAY_MS = 30000;
 
 export function useLiveData() {
   const [connected, setConnected] = useState(false);
@@ -28,7 +30,6 @@ export function useLiveData() {
   // WS "blocklist" broadcast so every open tab agrees); local-state-only
   // in demo mode, same as alert acknowledgement.
   const [blockedIps, setBlockedIps] = useState(() => new Map());
-  const wsRef = useRef(null);
   const demoTimer = useRef(null);
   const [attempt, setAttempt] = useState(0);
   const [skipAuth, setSkipAuth] = useState(false);
@@ -76,6 +77,155 @@ export function useLiveData() {
 
   useEffect(() => {
     let cancelled = false;
+    let ws = null;
+    let statsPoll = null;
+    let reconnectTimer = null;
+    let reconnectAttempt = 0;
+    let flowCursor = 0;
+    let alertCursor = 0;
+
+    function mergeById(current, incoming, limit) {
+      const byId = new Map(current.map((item) => [item.id, item]));
+      for (const item of incoming) {
+        if (item?.id != null) byId.set(item.id, item);
+      }
+      return [...byId.values()]
+        .sort((a, b) => a.id - b.id)
+        .slice(-limit);
+    }
+
+    async function backfillFlows() {
+      let afterId = flowCursor;
+      while (!cancelled) {
+        const page = await api.flows({ after_id: afterId, limit: 1000 });
+        if (cancelled) return;
+        const normalized = page.map(normalizeFlow);
+        const lastId = normalized.reduce((max, flow) => Math.max(max, flow.id || 0), afterId);
+        if (lastId > afterId) {
+          flowCursor = Math.max(flowCursor, lastId);
+          setFlows((prev) => mergeById(prev, normalized, MAX_FLOWS));
+        }
+        if (page.length < 1000 || lastId <= afterId) return;
+        afterId = lastId;
+      }
+    }
+
+    async function backfillAlerts() {
+      let afterId = alertCursor;
+      while (!cancelled) {
+        const page = await api.alerts({ after_id: afterId, limit: 1000 });
+        if (cancelled) return;
+        const lastId = page.reduce((max, alert) => Math.max(max, alert.id || 0), afterId);
+        if (lastId > afterId) {
+          alertCursor = Math.max(alertCursor, lastId);
+          setAlerts((prev) => mergeById(prev, page, MAX_ALERTS));
+        }
+        if (page.length < 1000 || lastId <= afterId) return;
+        afterId = lastId;
+      }
+    }
+
+    async function backfillMissedEvents(socket) {
+      try {
+        await Promise.all([backfillFlows(), backfillAlerts()]);
+      } catch (error) {
+        if (cancelled || ws !== socket) return;
+        if (error instanceof ApiAuthError) setNeedsApiKey(true);
+        console.error("Unable to resynchronize live events after reconnect", error);
+        socket.close();
+      }
+    }
+
+    function scheduleReconnect() {
+      if (cancelled || reconnectTimer) return;
+      const delay = Math.min(
+        RECONNECT_BASE_DELAY_MS * (2 ** reconnectAttempt),
+        RECONNECT_MAX_DELAY_MS,
+      );
+      reconnectAttempt = Math.min(reconnectAttempt + 1, 5);
+      reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        openSocket();
+      }, delay);
+    }
+
+    function handleSocketMessage(msg) {
+      if (cancelled) return;
+      const events = msg.type === "batch" && Array.isArray(msg.events) ? msg.events : [msg];
+      const nextFlows = [];
+      const nextAlerts = [];
+      const blocklistEvents = [];
+      for (const event of events) {
+        if (event.type === "flow") {
+          nextFlows.push(event.flow);
+          flowCursor = Math.max(flowCursor, event.flow?.id || 0);
+        } else if (event.type === "alert") {
+          nextAlerts.push(event.alert);
+          alertCursor = Math.max(alertCursor, event.alert?.id || 0);
+        } else if (event.type === "blocklist") blocklistEvents.push(event);
+      }
+      if (nextFlows.length) {
+        setFlows((prev) => mergeById(prev, nextFlows, MAX_FLOWS));
+      }
+      if (nextAlerts.length) {
+        setAlerts((prev) => mergeById(prev, nextAlerts, MAX_ALERTS));
+      }
+      if (blocklistEvents.length) {
+        setBlockedIps((prev) => {
+          const next = new Map(prev);
+          for (const event of blocklistEvents) {
+            if (event.action === "block") next.set(event.ip, { reason: event.reason, createdAt: event.ts * 1000 });
+            else next.delete(event.ip);
+          }
+          return next;
+        });
+      }
+    }
+
+    async function openSocket() {
+      if (cancelled || ws) return;
+      try {
+        const socket = await connectSocket(handleSocketMessage);
+        if (cancelled) {
+          socket?.close();
+          return;
+        }
+        if (!socket) {
+          scheduleReconnect();
+          return;
+        }
+        ws = socket;
+        socket.onopen = () => {
+          if (cancelled || ws !== socket) return;
+          reconnectAttempt = 0;
+          setConnected(true);
+          backfillMissedEvents(socket);
+        };
+        const handleDisconnect = () => {
+          if (ws !== socket) return;
+          ws = null;
+          if (!cancelled) {
+            setConnected(false);
+            scheduleReconnect();
+          }
+        };
+        socket.onclose = handleDisconnect;
+        socket.onerror = () => {
+          handleDisconnect();
+          socket.close();
+        };
+        if (socket.readyState === 1) {
+          reconnectAttempt = 0;
+          setConnected(true);
+          backfillMissedEvents(socket);
+        }
+      } catch {
+        if (!cancelled) {
+          setConnected(false);
+          scheduleReconnect();
+        }
+      }
+    }
 
     async function tryBackend() {
       if (skipAuth) {
@@ -103,8 +253,10 @@ export function useLiveData() {
         ]);
         if (cancelled) return;
         setNeedsApiKey(false);
-        setConnected(true);
+        setConnected(false);
         setDemoMode(false);
+        flowCursor = initFlows.reduce((max, flow) => Math.max(max, flow.id || 0), 0);
+        alertCursor = initAlerts.reduce((max, alert) => Math.max(max, alert.id || 0), 0);
         setFlows(initFlows.map(normalizeFlow).reverse());
         setAlerts(initAlerts.reverse());
         setStats(initStats);
@@ -112,28 +264,14 @@ export function useLiveData() {
           initBlocklist.filter((b) => b.active).map((b) => [b.ip, { reason: b.reason, alertId: b.alert_id, createdAt: b.created_at }])
         ));
 
-        const ws = await connectSocket((msg) => {
-          if (msg.type === "flow") {
-            setFlows((prev) => [...prev.slice(-MAX_FLOWS + 1), msg.flow]);
-          } else if (msg.type === "alert") {
-            setAlerts((prev) => [...prev.slice(-MAX_ALERTS + 1), msg.alert]);
-          } else if (msg.type === "blocklist") {
-            setBlockedIps((prev) => {
-              const next = new Map(prev);
-              if (msg.action === "block") next.set(msg.ip, { reason: msg.reason, createdAt: msg.ts * 1000 });
-              else next.delete(msg.ip);
-              return next;
-            });
-          }
-        });
-        ws.onclose = () => setConnected(false);
-        ws.onerror = () => setConnected(false);
-        wsRef.current = ws;
+        await openSocket();
+        if (cancelled) return;
 
-        const poll = setInterval(() => {
-          api.stats().then(setStats).catch(() => {});
+        statsPoll = setInterval(() => {
+          api.stats().then((nextStats) => {
+            if (!cancelled) setStats(nextStats);
+          }).catch(() => {});
         }, 4000);
-        return () => clearInterval(poll);
       } catch (e) {
         if (cancelled) return;
         if (e instanceof ApiAuthError) {
@@ -177,7 +315,9 @@ export function useLiveData() {
 
     return () => {
       cancelled = true;
-      if (wsRef.current) wsRef.current.close();
+      if (statsPoll) clearInterval(statsPoll);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) ws.close();
       if (demoTimer.current) clearInterval(demoTimer.current);
     };
   }, [attempt, skipAuth]);

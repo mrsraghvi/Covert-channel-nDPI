@@ -4,6 +4,7 @@ import Sidebar from "./components/Sidebar";
 import Topbar from "./components/Topbar";
 import ApiKeyGate from "./components/ApiKeyGate";
 import { useLiveData } from "./hooks/useLiveData";
+import { groupAlerts } from "./lib/alertGroups";
 
 // Load route pages after the app shell so chart dependencies do not inflate
 // the initial bundle, especially for users who navigate away from Dashboard.
@@ -28,6 +29,9 @@ export default function App() {
     flows, alerts, stats, blockedIps, blockIp, unblockIp, acknowledgeAlert,
   } = useLiveData();
   const [manualGate, setManualGate] = useState(false);
+  const activeIncidents = groupAlerts(
+    alerts.filter((a) => !a.acknowledged && (a.confidence === "CRITICAL" || a.confidence === "HIGH")),
+  ).length;
 
   const showGate = needsApiKey || manualGate;
 
@@ -39,7 +43,7 @@ export default function App() {
           connected={connected}
           demoMode={demoMode}
           packetsPerSec={stats?.packets_per_sec ?? 0}
-          activeAlerts={alerts.filter((a) => !a.acknowledged && (a.confidence === "CRITICAL" || a.confidence === "HIGH")).length}
+          activeIncidents={activeIncidents}
           onOpenApiKey={() => setManualGate(true)}
         />
         <main style={{ flex: 1, overflowY: "auto", padding: "24px 28px 60px" }}>

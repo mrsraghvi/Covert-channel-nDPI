@@ -27,7 +27,7 @@ class SimulatorTests(unittest.IsolatedAsyncioTestCase):
             patch.object(simulator.asyncio, "sleep", side_effect=stop_after_twenty_ticks) as sleep,
         ):
             class Engine:
-                async def ingest(self, _record):
+                async def enqueue(self, _record):
                     records.append(_record)
 
             await simulator.run_simulator(Engine(), stop_event)
